@@ -49,8 +49,12 @@ public class SignLanguagePlayer_sample_检查 : MonoBehaviour
     public Vector3 positionOffset = Vector3.zero;
 
     [Header("旋转驱动")]
-    [Tooltip("对整条手臂(肩/上臂/前臂)直接应用 JSON local_rotation，恢复位置驱动丢失的肘部弯曲与前臂 roll。躯干默认不直驱(见下)。Hips/颈/头与手、手指仍走位置驱动；腿锁定与脚底锚定不受影响。")]
-    public bool rotationDriving = true;
+    [Tooltip("(建议保持关闭)对整条手臂直接应用 JSON local_rotation。JSON 旋转处于相机坐标系,与模型骨骼朝向不对应,直驱会把手臂张开成 T-pose;关闭后手臂与其余骨骼一致走位置驱动。")]
+    public bool rotationDriving = false;
+
+    [Header("身体坐标系对齐")]
+    [Tooltip("JSON 为相机坐标系:整帧带一个随帧变化的刚体倾斜(实测 Hips→Neck 与竖直夹角 33°~43°,每帧不同)。开启后每帧用数据自身的躯干轴(Hips→Neck)与肩线(RightShoulder→LeftShoulder)估计该整体旋转并从所有目标方向中扣除,模型保持直立站姿,仅保留真实手势。")]
+    public bool alignBodyFrame = true;
 
     [Tooltip("把躯干(Spine/Chest/UpperChest)也纳入旋转直驱。默认关闭：JSON 局部旋转坐标系与本检查骨架不同构，直驱躯干会严重扭曲；仅当骨架与数据基准同构(如主播放器的 Rigify DEF)时可打开。")]
     public bool rotationDrivingTorso = false;
@@ -72,6 +76,9 @@ public class SignLanguagePlayer_sample_检查 : MonoBehaviour
     private Dictionary<string, Transform> _boneCache = new Dictionary<string, Transform>();
     private Dictionary<string, Vector3> _boneRestPositions = new Dictionary<string, Vector3>();
     private Dictionary<string, Quaternion> _boneRestRotations = new Dictionary<string, Quaternion>();
+    // 身体坐标系对齐:模型 rest 姿态的身体旋转(与 ApplyFrameDirect 中数据侧同公式,配套使用)
+    private Quaternion _bodyFrameRestRot = Quaternion.identity;
+    private bool _bodyFrameRestValid = false;
     private bool _isPlaying = false;
     private bool _isInitialized = false;
     private float _playbackTime = 0f;
@@ -412,6 +419,9 @@ public class SignLanguagePlayer_sample_检查 : MonoBehaviour
             }
         }
 
+        // 计算模型 rest 姿态的"身体坐标系"(供每帧把相机坐标系的数据对齐到模型)
+        ComputeRestBodyFrame();
+
         Debug.Log($"[SignLanguagePlayer_sample_检查] 初始化完成: {_boneCache.Count} 骨骼, "
                   + $"{_animData.total_frames} 帧, {_animData.fps} FPS, "
                   + $"时长 {_animDuration:F2}s, 词条: {_animData.word}");
@@ -540,6 +550,23 @@ public class SignLanguagePlayer_sample_检查 : MonoBehaviour
                 jsonRot[bp.bone_name] = new Quaternion(bp.local_rotation[0], bp.local_rotation[1], bp.local_rotation[2], bp.local_rotation[3]);
         }
 
+        // 1b. 身体坐标系对齐:JSON 是相机坐标系,整帧带一个随帧变化的刚体倾斜
+        //     (实测 Hips→Neck 与竖直夹角 33°~43°)。用数据自身的躯干轴估计该旋转,
+        //     并从所有"指向方向"中扣除,否则模型会被压成弯腰断腰式扭曲。
+        //     [2026-11-18 修复] 原实现用"肩线(左肩-右肩)叉乘躯干轴"推数据帧前向,
+        //     实测会引入 180° 偏航翻转(头后仰、手臂向后;关闭 alignBodyFrame 时方向才正确)。
+        //     故改为仅按躯干轴做倾斜校正(FromToRotation 到世界竖直),
+        //     保留数据自身的前后/左右方向(已由关闭对齐的对照实验验证正确)。
+        Quaternion frameAlign = Quaternion.identity;
+        if (alignBodyFrame && _bodyFrameRestValid
+            && jsonPos.TryGetValue("Hips", out Vector3 dHips)
+            && jsonPos.TryGetValue("Neck", out Vector3 dNeck))
+        {
+            Vector3 upData = (dNeck - dHips).normalized;
+            if (upData.sqrMagnitude > 1e-8f)
+                frameAlign = Quaternion.FromToRotation(upData, Vector3.up);
+        }
+
         // 2. 计算每根骨骼的 delta-from-rest 世界旋转
         var newWorldRot = new Dictionary<string, Quaternion>();
         foreach (var kv in _boneCache)
@@ -550,7 +577,7 @@ public class SignLanguagePlayer_sample_检查 : MonoBehaviour
             if (!jsonPos.TryGetValue(child, out Vector3 childPos)) continue;
 
             Vector3 restDir = RestDirection(bone, child);
-            Vector3 targetDir = childPos - selfPos;
+            Vector3 targetDir = frameAlign * (childPos - selfPos);
             if (restDir.sqrMagnitude < 1e-8f || targetDir.sqrMagnitude < 1e-8f) continue;
 
             Quaternion delta = Quaternion.FromToRotation(restDir.normalized, targetDir.normalized);
@@ -623,7 +650,7 @@ public class SignLanguagePlayer_sample_检查 : MonoBehaviour
             && _boneRestPositions.ContainsKey("Head") && _boneRestPositions.ContainsKey("Neck"))
         {
             Vector3 restDir = _boneRestPositions["Head"] - _boneRestPositions["Neck"];
-            Vector3 targetDir = jsonPos["Head"] - jsonPos["Neck"];
+            Vector3 targetDir = frameAlign * (jsonPos["Head"] - jsonPos["Neck"]);
             if (restDir.sqrMagnitude > 1e-8f && targetDir.sqrMagnitude > 1e-8f)
                 newWorldRot["Head"] = Quaternion.FromToRotation(restDir.normalized, targetDir.normalized) * _boneRestRotations["Head"];
         }
@@ -706,6 +733,36 @@ public class SignLanguagePlayer_sample_检查 : MonoBehaviour
                 _hipsBone.position = p;
             }
         }
+    }
+
+    /// <summary>
+    /// 用模型 rest pose 的 Hips→Neck(躯干轴)与 RightShoulder→LeftShoulder(肩线)
+    /// 构建 rest 身体坐标系旋转。与 ApplyFrameDirect 中对数据帧的同名计算配套:
+    /// frameAlign = Q_rest * Inverse(Q_data) 把相机坐标系的目标方向映射回模型坐标系。
+    /// </summary>
+    private void ComputeRestBodyFrame()
+    {
+        _bodyFrameRestValid = false;
+        _bodyFrameRestRot = Quaternion.identity;
+        if (!_boneRestPositions.TryGetValue("Hips", out Vector3 hips)
+            || !_boneRestPositions.TryGetValue("Neck", out Vector3 neck)
+            || !_boneRestPositions.TryGetValue("LeftShoulder", out Vector3 ls)
+            || !_boneRestPositions.TryGetValue("RightShoulder", out Vector3 rs))
+        {
+            Debug.LogWarning("[SignLanguagePlayer_sample_检查] 身体坐标系对齐缺少 Hips/Neck/肩部 rest 位置,已禁用。");
+            return;
+        }
+        Vector3 up = (neck - hips).normalized;
+        Vector3 right = (ls - rs).normalized;
+        right = (right - up * Vector3.Dot(right, up)).normalized;
+        Vector3 fwd = Vector3.Cross(right, up);
+        if (up.sqrMagnitude < 1e-8f || right.sqrMagnitude < 1e-8f || fwd.sqrMagnitude < 1e-8f)
+        {
+            Debug.LogWarning("[SignLanguagePlayer_sample_检查] rest 身体坐标系退化,已禁用对齐。");
+            return;
+        }
+        _bodyFrameRestRot = Quaternion.LookRotation(fwd, up);
+        _bodyFrameRestValid = true;
     }
 
     /// <summary>
@@ -857,6 +914,145 @@ public class SignLanguagePlayer_sample_检查 : MonoBehaviour
     public bool IsPlaying()
     {
         return _isPlaying;
+    }
+
+    [Header("诊断")]
+    [Tooltip("右键组件菜单「诊断-躯干骨骼位置对比」使用的帧号")]
+    public int diagFrameIndex = 0;
+
+    /// <summary>
+    /// 诊断：应用指定帧后，并排输出「模型实际骨骼位置/段角」与「数据要求的段角」，
+    /// 并输出腿骨相对 rest 的位移（验证腿是否被 Hips 旋转甩开）。Context 菜单触发。
+    /// </summary>
+    [ContextMenu("诊断-躯干骨骼位置对比")]
+    public void DiagnoseTrunkPositions()
+    {
+        // 编辑模式（未进 Play）下，脚本编译域重载后 Animator 可能尚未绑定骨骼，
+        // GetBoneTransform 会返回 null 导致缓存为空。先强制 Rebind 建立绑定。
+        var preAnim = GetComponent<Animator>();
+        if (preAnim != null)
+        {
+            preAnim.enabled = true;
+            preAnim.Rebind();
+            LogPoseDiagnostics(preAnim, "诊断前-Rebind后");
+        }
+
+        if (!_isInitialized && !Initialize()) return;
+        if (_animData == null || _animData.frames == null || _animData.frames.Length == 0) return;
+        int idx = Mathf.Clamp(diagFrameIndex, 0, _animData.frames.Length - 1);
+        ApplyFrameAt(idx);
+        var frame = _animData.frames[idx];
+
+        // 数据侧关节位置（相机系原样）
+        var jp = new Dictionary<string, Vector3>();
+        foreach (var bp in frame.bone_poses)
+            if (bp.local_position != null && bp.local_position.Length >= 3)
+                jp[bp.bone_name] = new Vector3(bp.local_position[0], bp.local_position[1], bp.local_position[2]);
+
+        string[] chain = { "Hips", "Spine", "Chest", "UpperChest", "Neck", "Head" };
+        var sb = new System.Text.StringBuilder();
+        sb.AppendLine($"[诊断] 帧 {idx} — 模型实际 vs 数据要求（角度=段方向与竖直夹角）");
+        sb.AppendLine($"状态: isInitialized={_isInitialized}, boneCache={_boneCache.Count}根, rest记录={_boneRestPositions.Count}根"
+            + (jp.ContainsKey("Hips") ? ", JSON含Hips" : ", JSON缺Hips!"));
+
+        // 1) rest 姿态躯干段角
+        var restLines = new List<string>();
+        for (int i = 0; i + 1 < chain.Length; i++)
+            if (_boneRestPositions.TryGetValue(chain[i], out var ra) && _boneRestPositions.TryGetValue(chain[i + 1], out var rb))
+            {
+                var d = rb - ra;
+                if (d.sqrMagnitude > 1e-8f)
+                    restLines.Add($"{chain[i]}→{chain[i + 1]}={Vector3.Angle(d.normalized, Vector3.up):F1}°");
+            }
+        sb.AppendLine("rest躯干段角: " + string.Join(", ", restLines));
+
+        // 2) 应用帧后模型的躯干段角与世界坐标
+        var modelPos = new Dictionary<string, Vector3>();
+        foreach (var nm in chain)
+            if (_boneCache.TryGetValue(nm, out var t)) modelPos[nm] = t.position;
+        var modelLines = new List<string>();
+        for (int i = 0; i + 1 < chain.Length; i++)
+            if (modelPos.TryGetValue(chain[i], out var pa) && modelPos.TryGetValue(chain[i + 1], out var pb))
+            {
+                var d = pb - pa;
+                if (d.sqrMagnitude > 1e-8f)
+                    modelLines.Add($"{chain[i]}→{chain[i + 1]}={Vector3.Angle(d.normalized, Vector3.up):F1}°");
+            }
+        sb.AppendLine("模型躯干段角: " + string.Join(", ", modelLines));
+        foreach (var nm in chain)
+            if (modelPos.TryGetValue(nm, out var pp))
+                sb.AppendLine($"  模型 {nm}: ({pp.x:F3}, {pp.y:F3}, {pp.z:F3})");
+
+        // 3) 数据侧（经倾斜校正后）躯干段角
+        Quaternion fa = Quaternion.identity;
+        if (jp.TryGetValue("Hips", out var dH) && jp.TryGetValue("Neck", out var dN))
+        {
+            var up = (dN - dH).normalized;
+            if (up.sqrMagnitude > 1e-8f) fa = Quaternion.FromToRotation(up, Vector3.up);
+        }
+        var dataLines = new List<string>();
+        for (int i = 0; i + 1 < chain.Length; i++)
+            if (jp.TryGetValue(chain[i], out var da) && jp.TryGetValue(chain[i + 1], out var db))
+            {
+                var d = fa * (db - da);
+                if (d.sqrMagnitude > 1e-8f)
+                    dataLines.Add($"{chain[i]}→{chain[i + 1]}={Vector3.Angle(d.normalized, Vector3.up):F1}°");
+            }
+        sb.AppendLine("数据躯干段角: " + string.Join(", ", dataLines));
+
+        // 4) Chest/Head 相对 Hips-Head 直线的水平偏移（模型 vs 数据，同口径）
+        float ModelOffset(string nm)
+        {
+            if (!modelPos.TryGetValue(nm, out var c) || !modelPos.TryGetValue("Hips", out var h) || !modelPos.TryGetValue("Head", out var hd)) return -1f;
+            var line = hd - h; var ln = line.magnitude;
+            if (ln < 1e-8f) return -1f;
+            var v = c - h;
+            return (v - Vector3.Dot(v, line / ln) * line / ln).magnitude;
+        }
+        float DataOffset(string nm)
+        {
+            if (!jp.TryGetValue(nm, out var c0) || !jp.TryGetValue("Hips", out var h0) || !jp.TryGetValue("Head", out var hd0)) return -1f;
+            var c = fa * c0; var h = fa * h0; var hd = fa * hd0;
+            var line = hd - h; var ln = line.magnitude;
+            if (ln < 1e-8f) return -1f;
+            var v = c - h;
+            return (v - Vector3.Dot(v, line / ln) * line / ln).magnitude;
+        }
+        sb.AppendLine($"Chest水平偏移(距Hips-Head直线): 模型={ModelOffset("Chest"):F3}m  数据={DataOffset("Chest"):F3}m");
+        sb.AppendLine($"Head 水平偏移: 模型={ModelOffset("Head"):F3}m  数据={DataOffset("Head"):F3}m");
+
+        // 5) 腿骨现在位置 vs rest（验证腿是否被 Hips 旋转甩开）
+        if (_animator != null)
+        {
+            foreach (var pair in new[] {
+                (HumanBodyBones.LeftUpperLeg, "LeftUpperLeg"), (HumanBodyBones.LeftFoot, "LeftFoot"),
+                (HumanBodyBones.RightUpperLeg, "RightUpperLeg"), (HumanBodyBones.RightFoot, "RightFoot") })
+            {
+                var t = _animator.GetBoneTransform(pair.Item1);
+                if (t != null && _boneRestPositions.TryGetValue(pair.Item2, out var rp))
+                    sb.AppendLine($"  {pair.Item2}: 现在({t.position.x:F3},{t.position.y:F3},{t.position.z:F3})  rest({rp.x:F3},{rp.y:F3},{rp.z:F3})");
+            }
+        }
+
+        string report = sb.ToString();
+        Debug.Log(report);
+        try
+        {
+            string projectRoot = System.IO.Path.GetDirectoryName(Application.dataPath);
+            string reportPath = System.IO.Path.Combine(projectRoot, $"诊断_躯干_帧{idx}.txt");
+            System.IO.File.WriteAllText(reportPath, report);
+            Debug.Log($"[诊断] 完整报告已写入文件: {reportPath}");
+        }
+        catch (System.Exception e)
+        {
+            Debug.LogWarning("[诊断] 写报告文件失败: " + e.Message);
+        }
+
+        // 诊断在编辑模式下直接改了骨骼 Transform，必须还原，否则反复运行会污染 rest pose，
+        // 下一次 Initialize() 记录的"静止姿态"将不再是模型的绑定姿态。
+        ResetToRestPose();
+        if (_animator != null) _animator.enabled = true;
+        Debug.Log("[诊断] 已恢复骨骼 rest 姿态与 Animator 状态（诊断不改变场景状态）");
     }
 
     // ================================================================

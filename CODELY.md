@@ -5,6 +5,7 @@
 ### User
 
 ### Feedback
+- [2026-11-14] 用户反馈：此前"描述问题→常规修法→用户试→再改"的循环反复失败并引入新问题。原因：AI 看不到 Unity 运行结果（验证回路断裂）、跨模块契约（骨骼命名/绑定姿态/坐标系/卷曲轴）未固化、一次改动过多。约定的新工作法：诊断先行——先写零风险观测工具（Python JSON 校验器 + Unity 编辑器自检脚本，报告写到磁盘供 AI 读取），用最小复现 JSON 二分定位问题模块，一次只改一个变量并用数据对比验证。禁止在无证据时直接改驱动逻辑。
 
 ### Project
 - [2026-08-16 15:31:32] User is building a sign-language / motion-capture system in Unity. Character has a Blender metarig (Rigify) with bone names like `upper_arm.L`, `f_index.01.R`, `spine.004`, etc. Python script `capture_motion.py` (at `C:\Users\sherr\CodeBuddy\Claw\python\`) uses OpenCV + MediaPipe to capture face (478pt) and pose (33pt) landmarks, outputs both raw MediaPipe JSON and a SignLanguagePlayer-compatible `_unity.json` with computed bone rotations. Python interpreter at `C:\Users\sherr\AppData\Local\Programs\Python\Python310\python.exe`.
